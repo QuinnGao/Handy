@@ -1,4 +1,38 @@
-# Handy
+# Handy (Qwen3 fork)
+
+> **This is the [`handy-qwen`](../) fork of [cjpais/Handy](https://github.com/cjpais/Handy).**
+> It adds a local Qwen3-ASR transcription backend (1.7B / 0.6B) via a managed Python sidecar,
+> alongside Handy's existing Whisper / Parakeet / Moonshine / SenseVoice / GigaAM / Canary / Cohere engines.
+>
+> macOS Apple Silicon is the supported platform for v0.1. See [`CHANGELOG_QWEN3.md`](CHANGELOG_QWEN3.md) and
+> [`../docs/superpowers/specs/2026-05-24-handy-qwen3-design.md`](../docs/superpowers/specs/2026-05-24-handy-qwen3-design.md)
+> for design details.
+>
+> ## Quick start (Qwen3)
+>
+> ```bash
+> brew install uv                      # bundled sidecar uses uv to manage its venv
+> cd Handy
+> bun install
+> bun run tauri dev                    # bindings.ts regenerates on first run
+> ```
+>
+> Then in the running app: Settings → Models → "Qwen3-ASR sidecar" card → **Install**.
+> First install runs `uv sync` (~2 min) to create the venv; first transcription pulls ~3.5 GB
+> of weights from HuggingFace to `~/.cache/huggingface`.
+>
+> ## Run the test pyramid
+>
+> ```bash
+> cd Handy/src-tauri && cargo test                   # Rust unit (75 + 10 Qwen3)
+> cd resources/qwen3-asr-sidecar
+> uv venv .venv-test --python 3.12
+> uv pip install --python .venv-test/bin/python -r tests/requirements-test.txt
+> .venv-test/bin/python -m pytest tests              # Python: 7 tests
+> bash Handy/tests/qwen3_e2e.sh                      # end-to-end smoke (downloads weights)
+> ```
+>
+> ---
 
 [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.com/invite/WVBeWsNXK4)
 

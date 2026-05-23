@@ -32,6 +32,11 @@ dist-ssr
 recording_*
 .crush/
 
+# Qwen3 sidecar local artifacts (venvs created by uv sync, e2e logs)
+src-tauri/resources/qwen3-asr-sidecar/.venv/
+src-tauri/resources/qwen3-asr-sidecar/.venv-test/
+qwen3-e2e.log
+
 # Playwright
 playwright-report/
 test-results/

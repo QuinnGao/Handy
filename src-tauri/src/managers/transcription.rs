@@ -1,6 +1,7 @@
-use crate::audio_toolkit::{apply_custom_words, filter_transcription_output};
+use crate::audio_toolkit::{apply_custom_words, filter_transcription_output, Qwen3SidecarClient};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
+use crate::managers::qwen3_sidecar::Qwen3SidecarManager;
 use crate::settings::{
     get_settings, ModelUnloadTimeout, OrtAcceleratorSetting, WhisperAcceleratorSetting,
 };
@@ -45,6 +46,10 @@ enum LoadedEngine {
     GigaAM(GigaAMModel),
     Canary(CanaryModel),
     Cohere(CohereModel),
+    /// Out-of-process Qwen3-ASR sidecar. The "engine" here is a thin HTTP
+    /// client; the heavy lifting (PyTorch, transformers, qwen-asr) runs in
+    /// a separate process managed by `Qwen3SidecarManager`.
+    Qwen3Sidecar(Qwen3SidecarClient),
 }
 
 /// RAII guard that clears the `is_loading` flag and notifies waiters on drop.
@@ -377,6 +382,28 @@ impl TranscriptionManager {
                 })?;
                 LoadedEngine::Cohere(engine)
             }
+            EngineType::Qwen3Sidecar => {
+                let sidecar = self
+                    .app_handle
+                    .try_state::<Arc<Qwen3SidecarManager>>()
+                    .ok_or_else(|| {
+                        let error_msg =
+                            "Qwen3 sidecar manager not registered in Tauri state".to_string();
+                        emit_loading_failed(&error_msg);
+                        anyhow::anyhow!(error_msg)
+                    })?;
+                if let Err(e) = sidecar.ensure_installed() {
+                    let error_msg = format!("Qwen3 sidecar install failed: {}", e);
+                    emit_loading_failed(&error_msg);
+                    return Err(anyhow::anyhow!(error_msg));
+                }
+                let port = sidecar.start(model_id).map_err(|e| {
+                    let error_msg = format!("Qwen3 sidecar failed to start: {}", e);
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+                LoadedEngine::Qwen3Sidecar(Qwen3SidecarClient::new(port))
+            }
         };
 
         // Update the current engine and model ID
@@ -628,6 +655,23 @@ impl TranscriptionManager {
                             cohere_engine
                                 .transcribe(&audio, &options)
                                 .map_err(|e| anyhow::anyhow!("Cohere transcription failed: {}", e))
+                        }
+                        LoadedEngine::Qwen3Sidecar(client) => {
+                            let lang = if validated_language == "auto" {
+                                None
+                            } else {
+                                Some(validated_language.clone())
+                            };
+                            // Handy's VAD pipeline emits 16 kHz mono f32 already.
+                            client
+                                .transcribe(&audio, 16_000, lang.as_deref())
+                                .map(|text| transcribe_rs::TranscriptionResult {
+                                    text,
+                                    segments: None,
+                                })
+                                .map_err(|e| {
+                                    anyhow::anyhow!("Qwen3 sidecar transcription failed: {}", e)
+                                })
                         }
                     }
                 },

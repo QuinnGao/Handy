@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tar::Archive;
 use tauri::{AppHandle, Emitter, Manager};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
 pub enum EngineType {
     Whisper,
     Parakeet,
@@ -27,6 +27,8 @@ pub enum EngineType {
     GigaAM,
     Canary,
     Cohere,
+    /// Out-of-process Qwen3-ASR sidecar (HTTP).
+    Qwen3Sidecar,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -610,6 +612,73 @@ impl ModelManager {
             },
         );
 
+        // Qwen3-ASR via local Python sidecar. The `filename` is a sentinel —
+        // these models don't live in models_dir but in the sidecar's venv +
+        // HuggingFace cache. update_download_status() has a Qwen3Sidecar
+        // branch that derives is_downloaded from the venv presence.
+        let qwen3_languages: Vec<String> = vec![
+            "zh", "zh-Hans", "zh-Hant", "en", "ja", "ko", "yue", "fr", "de", "es", "pt", "it",
+            "ru", "ar", "th", "vi", "id", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs",
+            "tl", "fa", "el", "hu", "mk", "ro",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        available_models.insert(
+            "qwen3-asr-1.7b".to_string(),
+            ModelInfo {
+                id: "qwen3-asr-1.7b".to_string(),
+                name: "Qwen3-ASR Standard (1.7B)".to_string(),
+                description:
+                    "Local Qwen3-ASR via sidecar. Best for Mandarin + 22 Chinese dialects, code-switching, and 30 languages."
+                        .to_string(),
+                filename: "sidecar:qwen3-asr-1.7b".to_string(),
+                url: None,
+                sha256: None,
+                size_mb: 3_700,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: false,
+                engine_type: EngineType::Qwen3Sidecar,
+                accuracy_score: 0.92,
+                speed_score: 0.55,
+                supports_translation: false,
+                is_recommended: false,
+                supported_languages: qwen3_languages.clone(),
+                supports_language_selection: true,
+                is_custom: false,
+            },
+        );
+
+        available_models.insert(
+            "qwen3-asr-0.6b".to_string(),
+            ModelInfo {
+                id: "qwen3-asr-0.6b".to_string(),
+                name: "Qwen3-ASR Lite (0.6B)".to_string(),
+                description:
+                    "Smaller Qwen3-ASR variant. Faster, ~1.5 GB weights. Slightly less accurate than Standard."
+                        .to_string(),
+                filename: "sidecar:qwen3-asr-0.6b".to_string(),
+                url: None,
+                sha256: None,
+                size_mb: 1_500,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: false,
+                engine_type: EngineType::Qwen3Sidecar,
+                accuracy_score: 0.86,
+                speed_score: 0.75,
+                supports_translation: false,
+                is_recommended: false,
+                supported_languages: qwen3_languages,
+                supports_language_selection: true,
+                is_custom: false,
+            },
+        );
+
         // Auto-discover custom Whisper models (.bin files) in the models directory
         if let Err(e) = Self::discover_custom_whisper_models(&models_dir, &mut available_models) {
             warn!("Failed to discover custom models: {}", e);
@@ -719,10 +788,37 @@ impl ModelManager {
         Ok(())
     }
 
+    /// Where the Qwen3-ASR sidecar's writable copy lives. Mirrors
+    /// `qwen3_sidecar::resolve_install_dir` so this module can answer
+    /// `is_downloaded` for sidecar models without a circular dependency.
+    fn qwen3_sidecar_install_dir(&self) -> Option<PathBuf> {
+        crate::portable::app_data_dir(&self.app_handle)
+            .ok()
+            .map(|d| d.join("sidecar"))
+    }
+
+    fn qwen3_sidecar_installed(&self) -> bool {
+        let dir = match self.qwen3_sidecar_install_dir() {
+            Some(d) => d,
+            None => return false,
+        };
+        dir.join(".venv").is_dir()
+            && dir.join("pyproject.toml").is_file()
+            && dir.join("uv.lock").is_file()
+            && dir.join("server.py").is_file()
+    }
+
     fn update_download_status(&self) -> Result<()> {
         let mut models = self.available_models.lock().unwrap();
+        let sidecar_installed = self.qwen3_sidecar_installed();
 
         for model in models.values_mut() {
+            if model.engine_type == EngineType::Qwen3Sidecar {
+                model.is_downloaded = sidecar_installed;
+                model.is_downloading = false;
+                model.partial_size = 0;
+                continue;
+            }
             if model.is_directory {
                 // For directory-based models, check if the directory exists
                 let model_path = self.models_dir.join(&model.filename);
@@ -992,6 +1088,16 @@ impl ModelManager {
 
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        // Qwen3 sidecar models aren't downloaded from blob.handy.computer.
+        // The frontend should call the dedicated install_qwen3_sidecar command
+        // instead. We return a friendly error so it's clear what to do.
+        if model_info.engine_type == EngineType::Qwen3Sidecar {
+            return Err(anyhow::anyhow!(
+                "Qwen3 sidecar models install via the sidecar manager; \
+                 use `install_qwen3_sidecar` command, not `download_model`."
+            ));
+        }
 
         let url = model_info
             .url
@@ -1394,10 +1500,26 @@ impl ModelManager {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn is_qwen3_sidecar_installed(&self) -> bool {
+        self.qwen3_sidecar_installed()
+    }
+
     pub fn get_model_path(&self, model_id: &str) -> Result<PathBuf> {
         let model_info = self
             .get_model_info(model_id)
             .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        // Qwen3 sidecar models are served by an out-of-process Python process.
+        // The "path" is the sidecar install dir; callers (transcription.rs)
+        // should branch on engine_type before calling this for sidecar models,
+        // but we return the install dir as a sensible default for tools.
+        if model_info.engine_type == EngineType::Qwen3Sidecar {
+            let dir = self
+                .qwen3_sidecar_install_dir()
+                .ok_or_else(|| anyhow::anyhow!("could not resolve sidecar install dir"))?;
+            return Ok(dir);
+        }
 
         if !model_info.is_downloaded {
             return Err(anyhow::anyhow!("Model not available: {}", model_id));
