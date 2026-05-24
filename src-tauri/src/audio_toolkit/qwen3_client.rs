@@ -1,23 +1,25 @@
-//! HTTP client for the Qwen3-ASR sidecar.
+//! Synchronous HTTP client for the Qwen3-ASR sidecar.
 //!
 //! Talks to a local FastAPI process implementing the OpenAI Whisper
 //! transcription API. The sidecar source lives in
 //! `src-tauri/resources/qwen3-asr-sidecar/`; see `server.py` for the contract.
 //!
-//! The client is **synchronous** by design — `TranscriptionManager::transcribe`
-//! is sync, and we want to keep its signature uniform across engines.
+//! Uses `ureq` (pure-sync, no tokio) on purpose. `TranscriptionManager::
+//! transcribe` is sync and runs from inside Tauri's async runtime via
+//! `actions.rs`; `reqwest::blocking` would create + drop an internal tokio
+//! runtime per call and panic with "Cannot drop a runtime in a context where
+//! blocking is not allowed."
 
 use std::io::Cursor;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
-use reqwest::blocking::{multipart, Client};
 use serde::Deserialize;
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
+const READ_TIMEOUT_SECS: u64 = 600; // first transcribe pulls weights
 const CONNECT_TIMEOUT_SECS: u64 = 5;
-const REQUEST_TIMEOUT_SECS: u64 = 600; // model load + first transcribe can be slow
 
 /// Mirrors the JSON returned by `GET /health` on the sidecar.
 #[derive(Debug, Deserialize, Clone)]
@@ -41,19 +43,18 @@ struct TranscriptionResponse {
 /// Synchronous client for a single sidecar instance bound to one port.
 pub struct Qwen3SidecarClient {
     base_url: String,
-    http: Client,
+    agent: ureq::Agent,
 }
 
 impl Qwen3SidecarClient {
     pub fn new(port: u16) -> Self {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .build()
-            .expect("reqwest blocking client build cannot fail with these settings");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .timeout_read(Duration::from_secs(READ_TIMEOUT_SECS))
+            .build();
         Self {
             base_url: format!("http://127.0.0.1:{}", port),
-            http,
+            agent,
         }
     }
 
@@ -64,24 +65,22 @@ impl Qwen3SidecarClient {
     pub fn health(&self) -> Result<Qwen3HealthStatus> {
         let url = format!("{}/health", self.base_url);
         let resp = self
-            .http
+            .agent
             .get(&url)
-            .send()
+            .call()
             .with_context(|| format!("GET {} failed", url))?;
-        if !resp.status().is_success() {
+        if resp.status() != 200 {
             return Err(anyhow!("sidecar health returned {}", resp.status()));
         }
-        let body: Qwen3HealthStatus = resp.json().context("parse /health response")?;
+        let body: Qwen3HealthStatus =
+            resp.into_json().context("parse /health response")?;
         Ok(body)
     }
 
     /// Send audio to `/v1/audio/transcriptions` and return the transcript.
     ///
-    /// `samples` are expected to be mono `f32` in `[-1.0, 1.0]` at any
-    /// sample rate; the audio is re-encoded to a 16-bit PCM WAV at the rate
-    /// you pass in `sample_rate`. The sidecar internally handles resampling.
-    /// To avoid an extra resample round-trip, callers should already feed
-    /// 16 kHz audio when possible (matches the rest of the Handy pipeline).
+    /// `samples` are mono `f32` in `[-1.0, 1.0]`. We re-encode them as a
+    /// 16-bit PCM WAV at `sample_rate` and post as `multipart/form-data`.
     pub fn transcribe(
         &self,
         samples: &[f32],
@@ -95,42 +94,37 @@ impl Qwen3SidecarClient {
         let wav_bytes = encode_wav_f32_mono(samples, sample_rate)
             .context("encoding samples as WAV for sidecar upload")?;
 
-        let mut form = multipart::Form::new()
-            .text("model", "qwen3-asr")
-            .text("response_format", "json")
-            .part(
-                "file",
-                multipart::Part::bytes(wav_bytes)
-                    .file_name("audio.wav")
-                    .mime_str("audio/wav")
-                    .context("setting WAV mime")?,
-            );
-
-        if let Some(lang) = language {
-            form = form.text("language", normalize_language(lang).to_string());
-        }
-
         let url = format!("{}/v1/audio/transcriptions", self.base_url);
+        let (body, content_type) = build_multipart(
+            wav_bytes,
+            language.map(normalize_language),
+        );
+
         let resp = self
-            .http
+            .agent
             .post(&url)
-            .multipart(form)
-            .send()
-            .with_context(|| format!("POST {} failed", url))?;
+            .set("content-type", &content_type)
+            .send_bytes(&body);
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
-            return Err(anyhow!(
-                "sidecar returned {} for transcribe: {}",
-                status,
-                truncate(&body, 500)
-            ));
+        match resp {
+            Ok(r) => {
+                let parsed: TranscriptionResponse = r
+                    .into_json()
+                    .context("parse /v1/audio/transcriptions response")?;
+                Ok(parsed.text)
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let body = r.into_string().unwrap_or_default();
+                Err(anyhow!(
+                    "sidecar returned {} for transcribe: {}",
+                    code,
+                    truncate(&body, 500)
+                ))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err(anyhow!("transport error calling {}: {}", url, t))
+            }
         }
-
-        let parsed: TranscriptionResponse =
-            resp.json().context("parse /v1/audio/transcriptions response")?;
-        Ok(parsed.text)
     }
 }
 
@@ -153,6 +147,67 @@ fn encode_wav_f32_mono(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
         writer.finalize().context("WavWriter::finalize")?;
     }
     Ok(buf.into_inner())
+}
+
+/// Hand-roll a minimal `multipart/form-data` body. ureq's `serde_multipart`
+/// helper requires building intermediate `File` objects; this is simpler.
+fn build_multipart(wav: Vec<u8>, language: Option<&str>) -> (Vec<u8>, String) {
+    // 32-char hex boundary — long enough to be unique vs WAV bytes.
+    let boundary = format!("----handyqwen3{:x}", rand_u128());
+    let content_type = format!("multipart/form-data; boundary={}", boundary);
+
+    let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 512);
+    let push = |b: &mut Vec<u8>, s: &str| b.extend_from_slice(s.as_bytes());
+
+    // model
+    push(&mut body, &format!("--{}\r\n", boundary));
+    push(
+        &mut body,
+        "content-disposition: form-data; name=\"model\"\r\n\r\nqwen3-asr\r\n",
+    );
+
+    // response_format
+    push(&mut body, &format!("--{}\r\n", boundary));
+    push(
+        &mut body,
+        "content-disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+    );
+
+    // language (optional)
+    if let Some(lang) = language {
+        push(&mut body, &format!("--{}\r\n", boundary));
+        push(
+            &mut body,
+            &format!(
+                "content-disposition: form-data; name=\"language\"\r\n\r\n{}\r\n",
+                lang
+            ),
+        );
+    }
+
+    // file
+    push(&mut body, &format!("--{}\r\n", boundary));
+    push(
+        &mut body,
+        "content-disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n",
+    );
+    push(&mut body, "content-type: audio/wav\r\n\r\n");
+    body.extend_from_slice(&wav);
+    push(&mut body, "\r\n");
+
+    push(&mut body, &format!("--{}--\r\n", boundary));
+    (body, content_type)
+}
+
+/// Cheap pseudo-random boundary. Not security-sensitive — just needs to
+/// avoid clashing with WAV bytes within a single request.
+fn rand_u128() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Map an ISO-639-1 code (or Qwen3 full name pass-through) to the
@@ -210,7 +265,6 @@ mod tests {
             .collect();
         let bytes = encode_wav_f32_mono(&samples, 16_000).expect("encode");
         assert!(bytes.len() > 44, "wav must contain header + data");
-        // Reading back should match length and sample rate.
         let reader =
             hound::WavReader::new(Cursor::new(&bytes)).expect("reread wav");
         let spec = reader.spec();
@@ -230,6 +284,24 @@ mod tests {
         assert_eq!(normalize_language("Sichuan"), "Sichuan");
     }
 
+    #[test]
+    fn multipart_body_contains_required_parts() {
+        let wav = vec![0u8, 1, 2, 3, 4];
+        let (body, ctype) = build_multipart(wav.clone(), Some("Chinese"));
+        assert!(ctype.starts_with("multipart/form-data; boundary="));
+        let body_str = String::from_utf8_lossy(&body).to_string();
+        assert!(body_str.contains("name=\"model\""));
+        assert!(body_str.contains("qwen3-asr"));
+        assert!(body_str.contains("name=\"response_format\""));
+        assert!(body_str.contains("name=\"language\""));
+        assert!(body_str.contains("Chinese"));
+        assert!(body_str.contains("filename=\"audio.wav\""));
+        // raw wav bytes must be present after the audio/wav header
+        assert!(body.windows(wav.len()).any(|w| w == wav.as_slice()));
+    }
+
+    /// `mockito` ships its own tiny HTTP server; we point a fresh
+    /// `Qwen3SidecarClient` at it and verify request/response shape.
     #[test]
     fn transcribe_with_mock_server() {
         use mockito::Server;

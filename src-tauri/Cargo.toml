@@ -62,7 +62,10 @@ tokio = "1.43.0"
 vad-rs = { git = "https://github.com/cjpais/vad-rs", default-features = false }
 enigo = "0.6.1"
 rodio = { git = "https://github.com/cjpais/rodio.git" }
-reqwest = { version = "0.12", features = ["json", "stream", "blocking", "multipart"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+# Pure-sync HTTP client for the Qwen3 sidecar: reqwest::blocking embeds a
+# tokio runtime that panics when dropped inside Tauri's async context.
+ureq = { version = "2", features = ["json"] }
 which = "6"
 futures-util = "0.3"
 rustfft = "6.4.0"
