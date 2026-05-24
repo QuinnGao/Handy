@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,31 @@ pub struct Qwen3SidecarManager {
     transition_lock: Arc<Mutex<()>>,
 }
 
+/// Lock a `Mutex` recovering from poison from a previous panic, matching the
+/// pattern Handy uses for the transcription engine. Without this, one panic
+/// inside a critical section bricks the manager for the rest of the app
+/// session — the next caller hits the poisoned mutex and panics again.
+fn poison_safe_lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| {
+        warn!("qwen3 sidecar mutex was poisoned by a prior panic; recovering");
+        p.into_inner()
+    })
+}
+
+fn poison_safe_read<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|p| {
+        warn!("qwen3 sidecar rwlock was poisoned; recovering reader");
+        p.into_inner()
+    })
+}
+
+fn poison_safe_write<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|p| {
+        warn!("qwen3 sidecar rwlock was poisoned; recovering writer");
+        p.into_inner()
+    })
+}
+
 impl Qwen3SidecarManager {
     pub fn new(app_handle: &AppHandle) -> Result<Self> {
         let install_dir = resolve_install_dir(app_handle)?;
@@ -117,17 +142,17 @@ impl Qwen3SidecarManager {
     }
 
     pub fn current_state(&self) -> SidecarState {
-        self.state.read().unwrap().clone()
+        poison_safe_read(&self.state).clone()
     }
 
     #[allow(dead_code)]
     pub fn current_port(&self) -> Option<u16> {
-        self.state.read().unwrap().port()
+        poison_safe_read(&self.state).port()
     }
 
     fn set_state(&self, new: SidecarState) {
         {
-            let mut s = self.state.write().unwrap();
+            let mut s = poison_safe_write(&self.state);
             *s = new.clone();
         }
         let _ = self
@@ -139,7 +164,7 @@ impl Qwen3SidecarManager {
     /// the writable install dir and run `uv sync` to create the venv.
     /// Idempotent: if the venv already exists this is a no-op.
     pub fn ensure_installed(&self) -> Result<()> {
-        let _guard = self.transition_lock.lock().unwrap();
+        let _guard = poison_safe_lock(&self.transition_lock);
 
         if venv_is_installed(&self.install_dir) {
             // Make sure state reflects reality (could be NotInstalled if
@@ -148,23 +173,34 @@ impl Qwen3SidecarManager {
             return Ok(());
         }
 
-        self.set_state(SidecarState::Installing {
-            message: "Copying sidecar files…".into(),
-        });
-        self.copy_bundled_sources()
-            .context("copy bundled sidecar sources")?;
+        // Wrap the body so any error path lands the state in Failed.
+        // Without this, a copy_bundled_sources error would leave state stuck
+        // on "Installing" and the UI install button would stay disabled.
+        let inner = || -> Result<()> {
+            self.set_state(SidecarState::Installing {
+                message: "Copying sidecar files…".into(),
+            });
+            self.copy_bundled_sources()
+                .context("copy bundled sidecar sources")?;
 
-        self.set_state(SidecarState::Installing {
-            message: "Running uv sync (may take a few minutes)…".into(),
-        });
-        self.run_uv_sync().map_err(|e| {
-            let err = format!("uv sync failed: {}", e);
-            self.set_state(SidecarState::Failed { error: err.clone() });
-            anyhow!(err)
-        })?;
+            self.set_state(SidecarState::Installing {
+                message: "Running uv sync (may take a few minutes)…".into(),
+            });
+            self.run_uv_sync().context("uv sync failed")?;
 
-        self.set_state(SidecarState::Idle);
-        Ok(())
+            self.set_state(SidecarState::Idle);
+            Ok(())
+        };
+
+        match inner() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let msg = format!("{:#}", e);
+                error!("qwen3 sidecar install failed: {}", msg);
+                self.set_state(SidecarState::Failed { error: msg });
+                Err(e)
+            }
+        }
     }
 
     fn copy_bundled_sources(&self) -> Result<()> {
@@ -181,6 +217,16 @@ impl Qwen3SidecarManager {
             "copying sidecar from {:?} to {:?}",
             resource_dir, self.install_dir
         );
+
+        if !resource_dir.is_dir() {
+            return Err(anyhow!(
+                "bundled sidecar resource dir not found at {:?}. \
+                 In dev mode, ensure src-tauri/resources/{}/ exists and Tauri \
+                 has been (re)built so the resource is picked up.",
+                resource_dir,
+                SIDECAR_DIR_NAME
+            ));
+        }
 
         for entry in fs::read_dir(&resource_dir)
             .with_context(|| format!("read resource dir {:?}", resource_dir))?
@@ -250,14 +296,14 @@ impl Qwen3SidecarManager {
     /// Start the sidecar with the given model id. Reuses a running process
     /// if one is already serving the same model.
     pub fn start(&self, model_id: &str) -> Result<u16> {
-        let _guard = self.transition_lock.lock().unwrap();
+        let _guard = poison_safe_lock(&self.transition_lock);
 
         let hf_model = hf_repo_for_model(model_id)
             .ok_or_else(|| anyhow!("unknown qwen3 model id: {}", model_id))?;
 
         // Reuse if already running with the right model.
         {
-            let state = self.state.read().unwrap();
+            let state = poison_safe_read(&self.state);
             if let SidecarState::Running {
                 port,
                 model_id: m, ..
@@ -330,7 +376,7 @@ impl Qwen3SidecarManager {
             });
         }
 
-        *self.child.lock().unwrap() = Some(child);
+        *poison_safe_lock(&self.child) = Some(child);
 
         match self.wait_for_health(port) {
             Ok(()) => {
@@ -370,7 +416,7 @@ impl Qwen3SidecarManager {
             }
             // Bail early if the child has already exited.
             {
-                let mut guard = self.child.lock().unwrap();
+                let mut guard = poison_safe_lock(&self.child);
                 if let Some(child) = guard.as_mut() {
                     if let Ok(Some(status)) = child.try_wait() {
                         return Err(anyhow!(
@@ -385,14 +431,14 @@ impl Qwen3SidecarManager {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let _guard = self.transition_lock.lock().unwrap();
+        let _guard = poison_safe_lock(&self.transition_lock);
         self.stop_inner()?;
         self.set_state(SidecarState::Idle);
         Ok(())
     }
 
     fn stop_inner(&self) -> Result<()> {
-        let mut guard = self.child.lock().unwrap();
+        let mut guard = poison_safe_lock(&self.child);
         if let Some(mut child) = guard.take() {
             let pid = child.id();
             info!("stopping qwen3 sidecar pid={}", pid);

@@ -211,7 +211,7 @@ mod tests {
         let bytes = encode_wav_f32_mono(&samples, 16_000).expect("encode");
         assert!(bytes.len() > 44, "wav must contain header + data");
         // Reading back should match length and sample rate.
-        let mut reader =
+        let reader =
             hound::WavReader::new(Cursor::new(&bytes)).expect("reread wav");
         let spec = reader.spec();
         assert_eq!(spec.channels, 1);
