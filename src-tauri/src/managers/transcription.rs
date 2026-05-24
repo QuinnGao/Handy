@@ -10,6 +10,7 @@ use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -275,7 +276,11 @@ impl TranscriptionManager {
             .get_model_info(model_id)
             .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        if !model_info.is_downloaded {
+        // Qwen3 sidecar models handle their own install state inside
+        // `Qwen3SidecarManager::ensure_installed`; the up-front
+        // `is_downloaded` gate doesn't apply.
+        let is_qwen3 = matches!(model_info.engine_type, EngineType::Qwen3Sidecar);
+        if !model_info.is_downloaded && !is_qwen3 {
             let error_msg = "Model not downloaded";
             let _ = self.app_handle.emit(
                 "model-state-changed",
@@ -289,7 +294,13 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!(error_msg));
         }
 
-        let model_path = self.model_manager.get_model_path(model_id)?;
+        // Sidecar engines never resolve to a file under models_dir — skip the
+        // path lookup since the variant branch doesn't read it.
+        let model_path = if is_qwen3 {
+            PathBuf::new()
+        } else {
+            self.model_manager.get_model_path(model_id)?
+        };
 
         // Create appropriate engine based on model type
         let emit_loading_failed = |error_msg: &str| {

@@ -426,6 +426,13 @@ export const useModelStore = create<ModelsStore>()(
         get().loadCurrentModel();
       });
 
+      // Emitted by ModelManager::refresh_download_status after the Qwen3
+      // sidecar installs — flips the two Qwen3 entries from "available" to
+      // "downloaded" in the picker.
+      listen("models-refreshed", () => {
+        get().loadModels();
+      });
+
       set({ initialized: true });
     },
   })),

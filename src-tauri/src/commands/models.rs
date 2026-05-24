@@ -90,7 +90,12 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
         .get_model_info(model_id)
         .ok_or_else(|| format!("Model not found: {}", model_id))?;
 
-    if !model_info.is_downloaded {
+    // Qwen3 sidecar models manage their own install state: `load_model`
+    // calls `Qwen3SidecarManager::ensure_installed` on demand, so skip the
+    // upfront `is_downloaded` gate for them.
+    if !model_info.is_downloaded
+        && model_info.engine_type != crate::managers::model::EngineType::Qwen3Sidecar
+    {
         return Err(format!("Model not downloaded: {}", model_id));
     }
 

@@ -1505,6 +1505,16 @@ impl ModelManager {
         self.qwen3_sidecar_installed()
     }
 
+    /// Re-scan disk for which models are downloaded and emit a refresh event
+    /// so the frontend re-fetches `get_available_models`. Used after the
+    /// Qwen3 sidecar installs its venv, since that flips two model entries
+    /// from `is_downloaded=false` to `true` without touching `models_dir`.
+    pub fn refresh_download_status(&self) -> Result<()> {
+        self.update_download_status()?;
+        let _ = self.app_handle.emit("models-refreshed", ());
+        Ok(())
+    }
+
     pub fn get_model_path(&self, model_id: &str) -> Result<PathBuf> {
         let model_info = self
             .get_model_info(model_id)
