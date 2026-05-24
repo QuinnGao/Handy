@@ -1,35 +1,36 @@
 # Handy (Qwen3 fork)
 
 > **This is the [`handy-qwen`](../) fork of [cjpais/Handy](https://github.com/cjpais/Handy).**
-> It adds a local Qwen3-ASR transcription backend (1.7B / 0.6B) via a managed Python sidecar,
-> alongside Handy's existing Whisper / Parakeet / Moonshine / SenseVoice / GigaAM / Canary / Cohere engines.
+> It adds Qwen3-ASR (1.7B / 0.6B) as a transcription backend powered by
+> `llama.cpp` (Metal-accelerated GGUF), alongside Handy's existing
+> Whisper / Parakeet / Moonshine / SenseVoice / GigaAM / Canary / Cohere engines.
 >
-> macOS Apple Silicon is the supported platform for v0.1. See [`CHANGELOG_QWEN3.md`](CHANGELOG_QWEN3.md) and
-> [`../docs/superpowers/specs/2026-05-24-handy-qwen3-design.md`](../docs/superpowers/specs/2026-05-24-handy-qwen3-design.md)
-> for design details.
+> macOS Apple Silicon is the supported platform for v0.2. See
+> [`CHANGELOG_QWEN3.md`](CHANGELOG_QWEN3.md) for the design rationale and
+> what changed between v0.1 (Python sidecar) and v0.2 (llama.cpp).
 >
 > ## Quick start (Qwen3)
 >
 > ```bash
-> brew install uv                      # bundled sidecar uses uv to manage its venv
+> brew install llama.cpp               # provides llama-mtmd-cli on PATH
 > cd Handy
 > bun install
 > bun run tauri dev                    # bindings.ts regenerates on first run
 > ```
 >
-> Then in the running app: Settings → Models → "Qwen3-ASR sidecar" card → **Install**.
-> First install runs `uv sync` (~2 min) to create the venv; first transcription pulls ~3.5 GB
-> of weights from HuggingFace to `~/.cache/huggingface`.
+> Then in the app: Settings → Models → pick **Qwen3-ASR Standard (1.7B)**
+> or **Lite (0.6B)**. No separate install step — the first transcription
+> downloads ~1.5 GB (1.7B) or ~0.8 GB (0.6B) into `~/.cache/huggingface/hub`
+> via llama.cpp's built-in fetcher and subsequent transcriptions reuse the
+> cache.
 >
 > ## Run the test pyramid
 >
 > ```bash
-> cd Handy/src-tauri && cargo test                   # Rust unit (75 + 10 Qwen3)
-> cd resources/qwen3-asr-sidecar
-> uv venv .venv-test --python 3.12
-> uv pip install --python .venv-test/bin/python -r tests/requirements-test.txt
-> .venv-test/bin/python -m pytest tests              # Python: 7 tests
-> bash Handy/tests/qwen3_e2e.sh                      # end-to-end smoke (downloads weights)
+> cd Handy/src-tauri && cargo test                   # Rust unit (75 incl. 12 Qwen3)
+> bash Handy/tests/qwen3_e2e.sh                      # end-to-end smoke (first run downloads weights)
+> # Real-model integration test (gated, downloads ~0.8 GB):
+> cargo test --features qwen3-integration --test qwen3_llamacpp_integration -- --nocapture
 > ```
 >
 > ---

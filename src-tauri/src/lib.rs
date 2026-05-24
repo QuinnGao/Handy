@@ -29,7 +29,6 @@ use env_filter::Builder as EnvFilterBuilder;
 use managers::audio::AudioRecordingManager;
 use managers::history::HistoryManager;
 use managers::model::ModelManager;
-use managers::qwen3_sidecar::Qwen3SidecarManager;
 use managers::transcription::TranscriptionManager;
 #[cfg(unix)]
 use signal_hook::consts::{SIGUSR1, SIGUSR2};
@@ -156,9 +155,6 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     );
     let history_manager =
         Arc::new(HistoryManager::new(app_handle).expect("Failed to initialize history manager"));
-    let qwen3_sidecar_manager = Arc::new(
-        Qwen3SidecarManager::new(app_handle).expect("Failed to initialize qwen3 sidecar manager"),
-    );
 
     // Apply accelerator preferences before any model loads
     managers::transcription::apply_accelerator_settings(app_handle);
@@ -168,7 +164,6 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(model_manager.clone());
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
-    app_handle.manage(qwen3_sidecar_manager.clone());
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -423,9 +418,6 @@ pub fn run(cli_args: CliArgs) {
             commands::transcription::set_model_unload_timeout,
             commands::transcription::get_model_load_status,
             commands::transcription::unload_model_manually,
-            commands::qwen3_sidecar::get_qwen3_sidecar_state,
-            commands::qwen3_sidecar::install_qwen3_sidecar,
-            commands::qwen3_sidecar::stop_qwen3_sidecar,
             commands::history::get_history_entries,
             commands::history::toggle_history_entry_saved,
             commands::history::get_audio_file_path,
@@ -617,15 +609,6 @@ pub fn run(cli_args: CliArgs) {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = &event {
                 show_main_window(app);
-            }
-            // Ensure the Qwen3 sidecar is killed before Handy exits so it
-            // doesn't linger as an orphan.
-            if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = &event {
-                if let Some(sidecar) = app.try_state::<Arc<Qwen3SidecarManager>>() {
-                    if let Err(e) = sidecar.stop() {
-                        log::warn!("failed to stop qwen3 sidecar on exit: {}", e);
-                    }
-                }
             }
             let _ = (app, event); // suppress unused warnings on non-macOS
         });

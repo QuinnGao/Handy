@@ -197,19 +197,6 @@
         "description": "Hold to record, release to stop"
       }
     },
-    "qwen3": {
-      "title": "Qwen3-ASR sidecar",
-      "subtitle": "Local Python service for Qwen3-ASR (Mandarin + dialects + 30 languages).",
-      "notInstalled": "Not installed",
-      "installing": "Installing",
-      "idle": "Installed (not running)",
-      "starting": "Starting on port",
-      "running": "Running",
-      "failed": "Failed",
-      "installButton": "Install",
-      "installingButton": "Installing…",
-      "stopButton": "Stop"
-    },
     "models": {
       "title": "Transcription Models",
       "description": "Select a transcription model or download additional models. Different models offer varying levels of accuracy and speed.",

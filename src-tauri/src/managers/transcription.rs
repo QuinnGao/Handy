@@ -1,7 +1,6 @@
-use crate::audio_toolkit::{apply_custom_words, filter_transcription_output, Qwen3SidecarClient};
+use crate::audio_toolkit::{apply_custom_words, filter_transcription_output, Qwen3LlamaCppRunner};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
-use crate::managers::qwen3_sidecar::Qwen3SidecarManager;
 use crate::settings::{
     get_settings, ModelUnloadTimeout, OrtAcceleratorSetting, WhisperAcceleratorSetting,
 };
@@ -47,10 +46,10 @@ enum LoadedEngine {
     GigaAM(GigaAMModel),
     Canary(CanaryModel),
     Cohere(CohereModel),
-    /// Out-of-process Qwen3-ASR sidecar. The "engine" here is a thin HTTP
-    /// client; the heavy lifting (PyTorch, transformers, qwen-asr) runs in
-    /// a separate process managed by `Qwen3SidecarManager`.
-    Qwen3Sidecar(Qwen3SidecarClient),
+    /// Qwen3-ASR via `llama-mtmd-cli`. The "engine" is a per-call CLI
+    /// spawn-and-parse; weights are managed by llama.cpp's HuggingFace
+    /// cache. No long-lived process is kept open between transcriptions.
+    Qwen3LlamaCpp(Qwen3LlamaCppRunner),
 }
 
 /// RAII guard that clears the `is_loading` flag and notifies waiters on drop.
@@ -276,10 +275,10 @@ impl TranscriptionManager {
             .get_model_info(model_id)
             .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        // Qwen3 sidecar models handle their own install state inside
-        // `Qwen3SidecarManager::ensure_installed`; the up-front
+        // Qwen3 llama.cpp models manage weights through llama.cpp's HF
+        // cache and download lazily on first transcription, so the upfront
         // `is_downloaded` gate doesn't apply.
-        let is_qwen3 = matches!(model_info.engine_type, EngineType::Qwen3Sidecar);
+        let is_qwen3 = matches!(model_info.engine_type, EngineType::Qwen3LlamaCpp);
         if !model_info.is_downloaded && !is_qwen3 {
             let error_msg = "Model not downloaded";
             let _ = self.app_handle.emit(
@@ -393,35 +392,27 @@ impl TranscriptionManager {
                 })?;
                 LoadedEngine::Cohere(engine)
             }
-            EngineType::Qwen3Sidecar => {
-                let sidecar = self
-                    .app_handle
-                    .try_state::<Arc<Qwen3SidecarManager>>()
+            EngineType::Qwen3LlamaCpp => {
+                // `filename` is the sentinel `llamacpp:<repo>:<quant>`. Strip
+                // the prefix to get the HF repo spec llama-mtmd-cli wants.
+                let hf_spec = model_info
+                    .filename
+                    .strip_prefix("llamacpp:")
                     .ok_or_else(|| {
-                        let error_msg =
-                            "Qwen3 sidecar manager not registered in Tauri state".to_string();
-                        emit_loading_failed(&error_msg);
-                        anyhow::anyhow!(error_msg)
-                    })?;
-                // Fail fast if the sidecar isn't installed yet. We deliberately
-                // do NOT auto-trigger `uv sync` here because that takes ~2 min
-                // and would freeze the model picker on "switching" the entire
-                // time with no progress UI. Direct the user to the dedicated
-                // Install button which streams progress.
-                if !self.model_manager.is_qwen3_sidecar_installed() {
-                    let error_msg = "Qwen3 sidecar not installed. Open Settings → \
-                                     Models and click 'Install' on the Qwen3-ASR \
-                                     sidecar card, then try again."
-                        .to_string();
-                    emit_loading_failed(&error_msg);
-                    return Err(anyhow::anyhow!(error_msg));
-                }
-                let port = sidecar.start(model_id).map_err(|e| {
-                    let error_msg = format!("Qwen3 sidecar failed to start: {}", e);
-                    emit_loading_failed(&error_msg);
-                    anyhow::anyhow!(error_msg)
+                        let err = format!(
+                            "Qwen3 model {} has malformed filename sentinel: {}",
+                            model_id, model_info.filename
+                        );
+                        emit_loading_failed(&err);
+                        anyhow::anyhow!(err)
+                    })?
+                    .to_string();
+                let runner = Qwen3LlamaCppRunner::new(hf_spec).map_err(|e| {
+                    let err = format!("Qwen3 llama.cpp runner setup failed: {}", e);
+                    emit_loading_failed(&err);
+                    anyhow::anyhow!(err)
                 })?;
-                LoadedEngine::Qwen3Sidecar(Qwen3SidecarClient::new(port))
+                LoadedEngine::Qwen3LlamaCpp(runner)
             }
         };
 
@@ -675,21 +666,21 @@ impl TranscriptionManager {
                                 .transcribe(&audio, &options)
                                 .map_err(|e| anyhow::anyhow!("Cohere transcription failed: {}", e))
                         }
-                        LoadedEngine::Qwen3Sidecar(client) => {
+                        LoadedEngine::Qwen3LlamaCpp(runner) => {
                             let lang = if validated_language == "auto" {
                                 None
                             } else {
                                 Some(validated_language.clone())
                             };
                             // Handy's VAD pipeline emits 16 kHz mono f32 already.
-                            client
+                            runner
                                 .transcribe(&audio, 16_000, lang.as_deref())
                                 .map(|text| transcribe_rs::TranscriptionResult {
                                     text,
                                     segments: None,
                                 })
                                 .map_err(|e| {
-                                    anyhow::anyhow!("Qwen3 sidecar transcription failed: {}", e)
+                                    anyhow::anyhow!("Qwen3 llama.cpp transcription failed: {}", e)
                                 })
                         }
                     }

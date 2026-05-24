@@ -27,8 +27,9 @@ pub enum EngineType {
     GigaAM,
     Canary,
     Cohere,
-    /// Out-of-process Qwen3-ASR sidecar (HTTP).
-    Qwen3Sidecar,
+    /// Qwen3-ASR via `llama-mtmd-cli` (llama.cpp). Weights are managed by
+    /// llama.cpp's HuggingFace cache, not Handy's models_dir.
+    Qwen3LlamaCpp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -612,10 +613,12 @@ impl ModelManager {
             },
         );
 
-        // Qwen3-ASR via local Python sidecar. The `filename` is a sentinel —
-        // these models don't live in models_dir but in the sidecar's venv +
-        // HuggingFace cache. update_download_status() has a Qwen3Sidecar
-        // branch that derives is_downloaded from the venv presence.
+        // Qwen3-ASR via llama.cpp's `llama-mtmd-cli`. Weights live in
+        // llama.cpp's HuggingFace cache (~/.cache/huggingface/hub/...),
+        // managed by the `-hf <repo>:<quant>` flag — Handy doesn't download
+        // them through its blob pipeline. `filename` is a sentinel used to
+        // derive the HF repo spec; `is_downloaded` is computed by inspecting
+        // the HF cache (see qwen3_llamacpp_cached_for).
         let qwen3_languages: Vec<String> = vec![
             "zh", "zh-Hans", "zh-Hant", "en", "ja", "ko", "yue", "fr", "de", "es", "pt", "it",
             "ru", "ar", "th", "vi", "id", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs",
@@ -631,19 +634,19 @@ impl ModelManager {
                 id: "qwen3-asr-1.7b".to_string(),
                 name: "Qwen3-ASR Standard (1.7B)".to_string(),
                 description:
-                    "Local Qwen3-ASR via sidecar. Best for Mandarin + 22 Chinese dialects, code-switching, and 30 languages."
+                    "Qwen3-ASR via llama.cpp (Metal-accelerated GGUF). Best for Mandarin + 22 Chinese dialects, code-switching, and 30 languages. Requires `brew install llama.cpp`. First transcription downloads ~1.5 GB of weights."
                         .to_string(),
-                filename: "sidecar:qwen3-asr-1.7b".to_string(),
+                filename: "llamacpp:ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0".to_string(),
                 url: None,
                 sha256: None,
-                size_mb: 3_700,
+                size_mb: 1_500,
                 is_downloaded: false,
                 is_downloading: false,
                 partial_size: 0,
                 is_directory: false,
-                engine_type: EngineType::Qwen3Sidecar,
+                engine_type: EngineType::Qwen3LlamaCpp,
                 accuracy_score: 0.92,
-                speed_score: 0.55,
+                speed_score: 0.70,
                 supports_translation: false,
                 is_recommended: false,
                 supported_languages: qwen3_languages.clone(),
@@ -658,19 +661,19 @@ impl ModelManager {
                 id: "qwen3-asr-0.6b".to_string(),
                 name: "Qwen3-ASR Lite (0.6B)".to_string(),
                 description:
-                    "Smaller Qwen3-ASR variant. Faster, ~1.5 GB weights. Slightly less accurate than Standard."
+                    "Smaller Qwen3-ASR variant via llama.cpp. Faster (~0.8 GB weights), slightly less accurate than Standard. Requires `brew install llama.cpp`."
                         .to_string(),
-                filename: "sidecar:qwen3-asr-0.6b".to_string(),
+                filename: "llamacpp:ggml-org/Qwen3-ASR-0.6B-GGUF:Q8_0".to_string(),
                 url: None,
                 sha256: None,
-                size_mb: 1_500,
+                size_mb: 800,
                 is_downloaded: false,
                 is_downloading: false,
                 partial_size: 0,
                 is_directory: false,
-                engine_type: EngineType::Qwen3Sidecar,
+                engine_type: EngineType::Qwen3LlamaCpp,
                 accuracy_score: 0.86,
-                speed_score: 0.75,
+                speed_score: 0.85,
                 supports_translation: false,
                 is_recommended: false,
                 supported_languages: qwen3_languages,
@@ -788,33 +791,15 @@ impl ModelManager {
         Ok(())
     }
 
-    /// Where the Qwen3-ASR sidecar's writable copy lives. Mirrors
-    /// `qwen3_sidecar::resolve_install_dir` so this module can answer
-    /// `is_downloaded` for sidecar models without a circular dependency.
-    fn qwen3_sidecar_install_dir(&self) -> Option<PathBuf> {
-        crate::portable::app_data_dir(&self.app_handle)
-            .ok()
-            .map(|d| d.join("sidecar"))
-    }
-
-    fn qwen3_sidecar_installed(&self) -> bool {
-        let dir = match self.qwen3_sidecar_install_dir() {
-            Some(d) => d,
-            None => return false,
-        };
-        dir.join(".venv").is_dir()
-            && dir.join("pyproject.toml").is_file()
-            && dir.join("uv.lock").is_file()
-            && dir.join("server.py").is_file()
-    }
-
     fn update_download_status(&self) -> Result<()> {
         let mut models = self.available_models.lock().unwrap();
-        let sidecar_installed = self.qwen3_sidecar_installed();
 
         for model in models.values_mut() {
-            if model.engine_type == EngineType::Qwen3Sidecar {
-                model.is_downloaded = sidecar_installed;
+            if model.engine_type == EngineType::Qwen3LlamaCpp {
+                // Derive HF cache presence from filename sentinel
+                // `llamacpp:<repo>:<quant>`.
+                let cached = qwen3_llamacpp_cached(&model.filename);
+                model.is_downloaded = cached;
                 model.is_downloading = false;
                 model.partial_size = 0;
                 continue;
@@ -1089,13 +1074,13 @@ impl ModelManager {
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        // Qwen3 sidecar models aren't downloaded from blob.handy.computer.
-        // The frontend should call the dedicated install_qwen3_sidecar command
-        // instead. We return a friendly error so it's clear what to do.
-        if model_info.engine_type == EngineType::Qwen3Sidecar {
+        // Qwen3 llama.cpp models download via llama-mtmd-cli on first use;
+        // there is no separate "download" step. Tell the frontend so its
+        // download button can be replaced with an inline hint.
+        if model_info.engine_type == EngineType::Qwen3LlamaCpp {
             return Err(anyhow::anyhow!(
-                "Qwen3 sidecar models install via the sidecar manager; \
-                 use `install_qwen3_sidecar` command, not `download_model`."
+                "Qwen3 weights are fetched by llama.cpp on first transcription; \
+                 select the model and start a recording — no separate download needed."
             ));
         }
 
@@ -1500,15 +1485,11 @@ impl ModelManager {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn is_qwen3_sidecar_installed(&self) -> bool {
-        self.qwen3_sidecar_installed()
-    }
-
     /// Re-scan disk for which models are downloaded and emit a refresh event
-    /// so the frontend re-fetches `get_available_models`. Used after the
-    /// Qwen3 sidecar installs its venv, since that flips two model entries
-    /// from `is_downloaded=false` to `true` without touching `models_dir`.
+    /// so the frontend re-fetches `get_available_models`. Useful after a
+    /// Qwen3 weight download completes, since those land in the HF cache
+    /// rather than Handy's models_dir.
+    #[allow(dead_code)]
     pub fn refresh_download_status(&self) -> Result<()> {
         self.update_download_status()?;
         let _ = self.app_handle.emit("models-refreshed", ());
@@ -1520,15 +1501,12 @@ impl ModelManager {
             .get_model_info(model_id)
             .ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        // Qwen3 sidecar models are served by an out-of-process Python process.
-        // The "path" is the sidecar install dir; callers (transcription.rs)
-        // should branch on engine_type before calling this for sidecar models,
-        // but we return the install dir as a sensible default for tools.
-        if model_info.engine_type == EngineType::Qwen3Sidecar {
-            let dir = self
-                .qwen3_sidecar_install_dir()
-                .ok_or_else(|| anyhow::anyhow!("could not resolve sidecar install dir"))?;
-            return Ok(dir);
+        // Qwen3 llama.cpp models are addressed by HF repo spec, not a path.
+        // transcription.rs branches on engine_type before calling this, but
+        // returning an empty PathBuf keeps `?` propagation happy for tools
+        // that inspect every model.
+        if model_info.engine_type == EngineType::Qwen3LlamaCpp {
+            return Ok(PathBuf::new());
         }
 
         if !model_info.is_downloaded {
@@ -1601,6 +1579,72 @@ impl ModelManager {
 
         info!("Download cancellation initiated for: {}", model_id);
         Ok(())
+    }
+}
+
+/// Parse the `llamacpp:<repo>:<quant>` filename sentinel into `(repo, quant)`.
+/// Returns `None` if the sentinel doesn't look right; callers fall back to
+/// "not cached" in that case.
+fn parse_qwen3_llamacpp_filename(filename: &str) -> Option<(&str, &str)> {
+    let rest = filename.strip_prefix("llamacpp:")?;
+    let (repo, quant) = rest.rsplit_once(':')?;
+    Some((repo, quant))
+}
+
+/// Check whether llama.cpp's HuggingFace cache contains the GGUF + mmproj
+/// files for a Qwen3-ASR model. Mirrors the layout produced by
+/// `llama-mtmd-cli -hf <repo>:<quant>`.
+///
+/// Example: `llamacpp:ggml-org/Qwen3-ASR-0.6B-GGUF:Q8_0` →
+///   `~/.cache/huggingface/hub/models--ggml-org--Qwen3-ASR-0.6B-GGUF/snapshots/*/Qwen3-ASR-0.6B-Q8_0.gguf`
+fn qwen3_llamacpp_cached(filename: &str) -> bool {
+    let (repo, quant) = match parse_qwen3_llamacpp_filename(filename) {
+        Some(x) => x,
+        None => return false,
+    };
+    let cache_root = match dirs_cache_dir() {
+        Some(d) => d.join("huggingface").join("hub"),
+        None => return false,
+    };
+    let repo_dir = cache_root.join(format!("models--{}", repo.replace('/', "--")));
+    let snapshots = repo_dir.join("snapshots");
+    let read = match fs::read_dir(&snapshots) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    // Model name from "Qwen3-ASR-0.6B-GGUF" → "Qwen3-ASR-0.6B-<QUANT>.gguf"
+    let model_basename = repo
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.strip_suffix("-GGUF"))
+        .unwrap_or("");
+    let main_file = format!("{}-{}.gguf", model_basename, quant);
+    let mmproj_file = format!("mmproj-{}-{}.gguf", model_basename, quant);
+    for entry in read.flatten() {
+        let snap = entry.path();
+        if snap.join(&main_file).exists() && snap.join(&mmproj_file).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+fn dirs_cache_dir() -> Option<PathBuf> {
+    // Apple Silicon-only project for v0.1; on macOS this is ~/Library/Caches
+    // but llama.cpp follows XDG-style `~/.cache/huggingface`, so synthesise
+    // that path ourselves.
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Best-effort on other platforms; this whole feature is mac-first.
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))
+            })
     }
 }
 
@@ -1777,5 +1821,35 @@ mod tests {
             ModelManager::verify_sha256(&missing_path, Some("anyexpectedhash"), "missing_model");
 
         assert!(result.is_err(), "missing file must return an error");
+    }
+
+    #[test]
+    fn parse_qwen3_llamacpp_filename_extracts_repo_and_quant() {
+        let parsed = parse_qwen3_llamacpp_filename(
+            "llamacpp:ggml-org/Qwen3-ASR-0.6B-GGUF:Q8_0",
+        );
+        assert_eq!(parsed, Some(("ggml-org/Qwen3-ASR-0.6B-GGUF", "Q8_0")));
+    }
+
+    #[test]
+    fn parse_qwen3_llamacpp_filename_rejects_bad_input() {
+        assert!(parse_qwen3_llamacpp_filename("ggml-org/Qwen3-ASR-0.6B-GGUF").is_none());
+        assert!(parse_qwen3_llamacpp_filename("llamacpp:no-colon").is_none());
+        assert!(parse_qwen3_llamacpp_filename("").is_none());
+    }
+
+    #[test]
+    fn qwen3_llamacpp_cache_check_is_false_when_dir_missing() {
+        let bogus_home = TempDir::new().unwrap();
+        // Direct the HF cache lookup at a non-existent path.
+        let saved = std::env::var_os("HOME");
+        std::env::set_var("HOME", bogus_home.path());
+        let cached = qwen3_llamacpp_cached("llamacpp:ggml-org/Qwen3-ASR-0.6B-GGUF:Q8_0");
+        if let Some(prev) = saved {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        assert!(!cached, "should be false when cache dir doesn't exist");
     }
 }
