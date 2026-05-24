@@ -11,8 +11,10 @@
 //! main weights and the mmproj audio encoder on first call, so there is no
 //! Python/uv/HTTP machinery to manage.
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -107,54 +109,92 @@ impl Qwen3LlamaCppRunner {
             self.hf_repo_spec,
             wav_path
         );
-        let child = cmd.spawn().with_context(|| {
+        let mut child = cmd.spawn().with_context(|| {
             format!(
                 "spawn `{}`; is llama.cpp installed? (brew install llama.cpp)",
                 self.binary.display()
             )
         })?;
+        let pid = child.id();
 
-        // Wait with a coarse timeout so a hung child doesn't deadlock Handy.
-        // We poll because `wait_with_output` has no built-in timeout.
-        let id = child.id();
-        let output = wait_with_timeout(child, Duration::from_secs(TIMEOUT_SECS))
-            .with_context(|| format!("llama-mtmd-cli (pid {}) timed out or failed", id))?;
+        // CRITICAL: drain stdout AND stderr from background threads. llama.cpp
+        // emits hundreds of log lines to stderr during model load + weight
+        // download progress; piping without reading fills the kernel pipe
+        // buffer (~16-64 KB on macOS) and the child then blocks writing
+        // stderr, making `try_wait()` return None forever. The reader threads
+        // keep both pipes drained so the child can finish.
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let stderr = child.stderr.take().expect("stderr was piped");
+        let stdout_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::with_capacity(8 * 1024);
+            BufReader::new(stdout).read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let stderr_handle = thread::spawn(move || -> std::io::Result<String> {
+            // Stream each line to Handy's log so the user can see download
+            // / load progress in the log file in real time.
+            let mut all = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                debug!("[llama-mtmd-cli] {}", line);
+                all.push_str(&line);
+                all.push('\n');
+            }
+            Ok(all)
+        });
+
+        // Now wait for the child with a coarse timeout. Because both pipes
+        // are being drained by the threads above, the child can run to
+        // completion without ever blocking on a full buffer.
+        let status = wait_with_timeout(&mut child, Duration::from_secs(TIMEOUT_SECS))
+            .with_context(|| format!("llama-mtmd-cli (pid {}) timed out", pid))?;
+
+        let stdout_bytes = stdout_handle
+            .join()
+            .map_err(|_| anyhow!("stdout reader thread panicked"))?
+            .context("read child stdout")?;
+        let stderr_text = stderr_handle
+            .join()
+            .map_err(|_| anyhow!("stderr reader thread panicked"))?
+            .context("read child stderr")?;
 
         let elapsed = started.elapsed();
         info!(
             "qwen3 llamacpp: cli exited status={} took={}ms",
-            output.status,
+            status,
             elapsed.as_millis()
         );
 
-        if !output.status.success() {
-            let stderr_tail = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
             return Err(anyhow!(
                 "llama-mtmd-cli failed ({}): {}",
-                output.status,
-                tail(&stderr_tail, 1200)
+                status,
+                tail(&stderr_text, 1200)
             ));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
     }
 }
 
 fn wait_with_timeout(
-    mut child: std::process::Child,
+    child: &mut std::process::Child,
     timeout: Duration,
-) -> Result<std::process::Output> {
+) -> Result<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait()? {
-            Some(_status) => return Ok(child.wait_with_output()?),
+            Some(status) => return Ok(status),
             None => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(anyhow!("timed out after {:?}", timeout));
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(200));
             }
         }
     }
