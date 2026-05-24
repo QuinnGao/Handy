@@ -32,8 +32,10 @@ use crate::audio_toolkit::Qwen3SidecarClient;
 const SIDECAR_DIR_NAME: &str = "qwen3-asr-sidecar";
 const VENV_DIR_NAME: &str = ".venv";
 const PID_FILE_NAME: &str = "sidecar.pid";
-const HEALTH_POLL_INTERVAL_MS: u64 = 300;
-const HEALTH_POLL_TIMEOUT_SECS: u64 = 60;
+const HEALTH_POLL_INTERVAL_MS: u64 = 200;
+// uvicorn boots in <10s typically; with QWEN3_PRELOAD=0 we never wait for
+// the actual model load here (that happens lazily on first transcribe).
+const HEALTH_POLL_TIMEOUT_SECS: u64 = 30;
 const STOP_GRACE_SECS: u64 = 5;
 const PORT_RANGE_START: u16 = 8801;
 const PORT_RANGE_END_EXCLUSIVE: u16 = 8811;
@@ -347,7 +349,12 @@ impl Qwen3SidecarManager {
             .arg("--no-access-log")
             .current_dir(&self.install_dir)
             .env("QWEN3_ASR_MODEL", hf_model)
-            .env("QWEN3_PRELOAD", "1")
+            // Lazy-load on first transcribe instead of blocking startup.
+            // With QWEN3_PRELOAD=1, /health would not respond at all until
+            // the ~3.5 GB weight download completed (5+ min first time),
+            // and `wait_for_health` would time out leaving the engine
+            // stuck "loading" forever from the UI's point of view.
+            .env("QWEN3_PRELOAD", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 

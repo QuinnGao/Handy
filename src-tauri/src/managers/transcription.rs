@@ -403,8 +403,16 @@ impl TranscriptionManager {
                         emit_loading_failed(&error_msg);
                         anyhow::anyhow!(error_msg)
                     })?;
-                if let Err(e) = sidecar.ensure_installed() {
-                    let error_msg = format!("Qwen3 sidecar install failed: {}", e);
+                // Fail fast if the sidecar isn't installed yet. We deliberately
+                // do NOT auto-trigger `uv sync` here because that takes ~2 min
+                // and would freeze the model picker on "switching" the entire
+                // time with no progress UI. Direct the user to the dedicated
+                // Install button which streams progress.
+                if !self.model_manager.is_qwen3_sidecar_installed() {
+                    let error_msg = "Qwen3 sidecar not installed. Open Settings → \
+                                     Models and click 'Install' on the Qwen3-ASR \
+                                     sidecar card, then try again."
+                        .to_string();
                     emit_loading_failed(&error_msg);
                     return Err(anyhow::anyhow!(error_msg));
                 }
