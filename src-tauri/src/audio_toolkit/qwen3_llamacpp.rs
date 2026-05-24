@@ -95,6 +95,19 @@ impl Qwen3LlamaCppRunner {
             .arg(wav_path)
             .arg("-p")
             .arg(prompt)
+            // Tight memory budget. Without these flags, llama-mtmd-cli runs
+            // its "fit params to device memory" auto-tuner and reserves
+            // multi-GB of Metal headroom regardless of model size. Handy's
+            // workload is short clips with short transcripts, so a 2K
+            // context + 256-token batch is plenty; keeping the KV cache on
+            // the CPU side frees Metal for the actual weights/activations.
+            .arg("-c")
+            .arg("2048")
+            .arg("-b")
+            .arg("256")
+            .arg("-ub")
+            .arg("256")
+            .arg("--no-kv-offload")
             // Don't pass --log-disable: that suppresses the model response
             // too, not just the diagnostic noise. Diagnostic chatter goes
             // to stderr; the transcript ("language X<asr_text>…") is the
