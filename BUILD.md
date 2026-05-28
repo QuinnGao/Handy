@@ -10,6 +10,27 @@ This guide covers how to set up the development environment and build Handy from
 - [Bun](https://bun.sh/) package manager
 - [Tauri Prerequisites](https://tauri.app/start/prerequisites/)
 
+### Runtime requirement: llama.cpp (only for the Qwen3-ASR backend)
+
+This fork adds a Qwen3-ASR engine that shells out to `llama-mtmd-cli` from
+[llama.cpp](https://github.com/ggml-org/llama.cpp). Build & run still
+work without it if you only use Whisper / Parakeet / Moonshine / etc., but
+selecting "Qwen3-ASR Standard (1.7B)" or "Lite (0.6B)" in the model
+picker errors with a clear "install llama.cpp" hint unless it's on PATH.
+
+```bash
+# macOS
+brew install llama.cpp
+
+# Linux: most distros do not yet ship llama.cpp in their repos; build
+# from source or use the GitHub release binaries from
+# https://github.com/ggml-org/llama.cpp/releases
+```
+
+First time you transcribe with a Qwen3 model, llama.cpp downloads the
+GGUF weights (~0.8 GB for 0.6B Q8_0, ~2.5 GB for 1.7B Q8_0) into
+`~/.cache/huggingface/hub/`. Subsequent calls reuse the cache.
+
 ### Platform-Specific Requirements
 
 #### macOS
@@ -66,6 +87,21 @@ bun install
 
 ```bash
 bun tauri dev
+```
+
+### One-shot helper
+
+The fork ships `scripts/handy.sh` which fixes PATH (`~/.cargo/bin`,
+`~/.bun/bin`, `/opt/homebrew/bin`), checks prerequisites — including
+`llama-mtmd-cli` — and exposes common workflows as subcommands:
+
+```bash
+scripts/handy.sh deps     # verify cargo / bun / llama-mtmd-cli are installed
+scripts/handy.sh dev      # bun run tauri dev
+scripts/handy.sh build    # bun run tauri build → .dmg + .app
+scripts/handy.sh check    # cargo check (fastest sanity)
+scripts/handy.sh test     # cargo test + bun lint + bun build
+scripts/handy.sh e2e      # tests/qwen3_e2e.sh (real llama-mtmd-cli)
 ```
 
 ### 4. Build for Production
