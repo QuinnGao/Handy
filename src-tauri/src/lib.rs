@@ -493,7 +493,11 @@ pub fn run(cli_args: CliArgs) {
         }))
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        // tauri-plugin-updater intentionally not registered: this fork ships
+        // without an auto-update channel, and the plugin requires its config
+        // block in tauri.conf.json — registering it with an empty config
+        // would panic at startup. Re-enable here together with the config
+        // block + TAURI_SIGNING_PRIVATE_KEY env if we ever ship updates.
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_macos_permissions::init())
